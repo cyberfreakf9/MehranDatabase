@@ -1,0 +1,565 @@
+ACCOUNTING STRUCTURE SCAN
+=========================
+
+MATCHING TABLES AND VIEWS
+------------------------
+
+TRIGGERS ON FINANCIAL AND ORDER TABLES
+-------------------------------------
+
+TRIGGER: prevent_payment_events_delete
+TABLE: payment_events
+CREATE TRIGGER prevent_payment_events_delete
+BEFORE DELETE ON payment_events
+BEGIN
+    SELECT RAISE(ABORT, 'Payment events cannot be deleted');
+END
+
+TRIGGER: prevent_payment_events_update
+TABLE: payment_events
+CREATE TRIGGER prevent_payment_events_update
+BEFORE UPDATE ON payment_events
+BEGIN
+    SELECT RAISE(ABORT, 'Payment events cannot be updated');
+END
+
+TRIGGER: trg_cancelled_goods_receipts_no_delete
+TABLE: goods_receipts
+CREATE TRIGGER trg_cancelled_goods_receipts_no_delete
+BEFORE DELETE ON goods_receipts
+WHEN OLD.status = 'cancelled'
+BEGIN
+    SELECT RAISE(
+        ABORT,
+        'Cancelled goods receipts cannot be deleted'
+    );
+END
+
+TRIGGER: trg_cancelled_goods_receipts_no_update
+TABLE: goods_receipts
+CREATE TRIGGER trg_cancelled_goods_receipts_no_update
+BEFORE UPDATE ON goods_receipts
+WHEN OLD.status = 'cancelled'
+BEGIN
+    SELECT RAISE(
+        ABORT,
+        'Cancelled goods receipts cannot be updated'
+    );
+END
+
+TRIGGER: trg_goods_receipt_inventory_match_insert
+TABLE: goods_receipt_items
+CREATE TRIGGER trg_goods_receipt_inventory_match_insert
+BEFORE INSERT ON goods_receipt_items
+BEGIN
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM purchase_order_items poi
+            INNER JOIN inventory i
+                ON i.id = NEW.inventory_id
+            WHERE poi.id = NEW.purchase_order_item_id
+              AND poi.purchase_order_id = NEW.purchase_order_id
+              AND (
+                    (
+                        poi.variant_id IS NULL
+                        AND i.product_id = poi.product_id
+                        AND i.variant_id IS NULL
+                    )
+                    OR
+                    (
+                        poi.variant_id IS NOT NULL
+                        AND i.variant_id = poi.variant_id
+                        AND i.product_id IS NULL
+                    )
+              )
+        )
+        THEN RAISE(
+            ABORT,
+            'Goods receipt inventory does not match purchase order item'
+        )
+    END;
+END
+
+TRIGGER: trg_goods_receipt_inventory_match_update
+TABLE: goods_receipt_items
+CREATE TRIGGER trg_goods_receipt_inventory_match_update
+BEFORE UPDATE OF
+    purchase_order_id,
+    purchase_order_item_id,
+    inventory_id
+ON goods_receipt_items
+BEGIN
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM purchase_order_items poi
+            INNER JOIN inventory i
+                ON i.id = NEW.inventory_id
+            WHERE poi.id = NEW.purchase_order_item_id
+              AND poi.purchase_order_id = NEW.purchase_order_id
+              AND (
+                    (
+                        poi.variant_id IS NULL
+                        AND i.product_id = poi.product_id
+                        AND i.variant_id IS NULL
+                    )
+                    OR
+                    (
+                        poi.variant_id IS NOT NULL
+                        AND i.variant_id = poi.variant_id
+                        AND i.product_id IS NULL
+                    )
+              )
+        )
+        THEN RAISE(
+            ABORT,
+            'Goods receipt inventory does not match purchase order item'
+        )
+    END;
+END
+
+TRIGGER: trg_goods_receipt_items_completed_immutable_delete
+TABLE: goods_receipt_items
+CREATE TRIGGER trg_goods_receipt_items_completed_immutable_delete
+BEFORE DELETE ON goods_receipt_items
+WHEN EXISTS (
+    SELECT 1
+    FROM goods_receipts gr
+    WHERE gr.id = OLD.goods_receipt_id
+      AND gr.status = 'completed'
+)
+BEGIN
+    SELECT RAISE(
+        ABORT,
+        'Items of completed goods receipts cannot be deleted'
+    );
+END
+
+TRIGGER: trg_goods_receipt_items_completed_immutable_insert
+TABLE: goods_receipt_items
+CREATE TRIGGER trg_goods_receipt_items_completed_immutable_insert
+BEFORE INSERT ON goods_receipt_items
+WHEN EXISTS (
+    SELECT 1
+    FROM goods_receipts gr
+    WHERE gr.id = NEW.goods_receipt_id
+      AND gr.status = 'completed'
+)
+BEGIN
+    SELECT RAISE(
+        ABORT,
+        'Cannot add items to a completed goods receipt'
+    );
+END
+
+TRIGGER: trg_goods_receipt_items_completed_immutable_update
+TABLE: goods_receipt_items
+CREATE TRIGGER trg_goods_receipt_items_completed_immutable_update
+BEFORE UPDATE ON goods_receipt_items
+WHEN EXISTS (
+    SELECT 1
+    FROM goods_receipts gr
+    WHERE gr.id = OLD.goods_receipt_id
+      AND gr.status = 'completed'
+)
+OR EXISTS (
+    SELECT 1
+    FROM goods_receipts gr
+    WHERE gr.id = NEW.goods_receipt_id
+      AND gr.status = 'completed'
+)
+BEGIN
+    SELECT RAISE(
+        ABORT,
+        'Items of completed goods receipts are immutable'
+    );
+END
+
+TRIGGER: trg_goods_receipt_items_prevent_overreceiving_insert
+TABLE: goods_receipt_items
+CREATE TRIGGER trg_goods_receipt_items_prevent_overreceiving_insert
+BEFORE INSERT ON goods_receipt_items
+BEGIN
+    SELECT CASE
+        WHEN (
+            SELECT COALESCE(SUM(gri.quantity_received), 0)
+            FROM goods_receipt_items gri
+            INNER JOIN goods_receipts gr
+                ON gr.id = gri.goods_receipt_id
+            WHERE gri.purchase_order_item_id =
+                  NEW.purchase_order_item_id
+              AND gr.status IN ('draft', 'completed')
+        ) + NEW.quantity_received > (
+            SELECT poi.ordered_quantity
+            FROM purchase_order_items poi
+            WHERE poi.id = NEW.purchase_order_item_id
+        )
+        THEN RAISE(
+            ABORT,
+            'Total received quantity cannot exceed the purchase order quantity'
+        )
+    END;
+END
+
+TRIGGER: trg_goods_receipt_items_prevent_overreceiving_update
+TABLE: goods_receipt_items
+CREATE TRIGGER trg_goods_receipt_items_prevent_overreceiving_update
+BEFORE UPDATE OF
+    purchase_order_item_id,
+    quantity_received,
+    goods_receipt_id
+ON goods_receipt_items
+BEGIN
+    SELECT CASE
+        WHEN (
+            SELECT COALESCE(SUM(gri.quantity_received), 0)
+            FROM goods_receipt_items gri
+            INNER JOIN goods_receipts gr
+                ON gr.id = gri.goods_receipt_id
+            WHERE gri.purchase_order_item_id =
+                  NEW.purchase_order_item_id
+              AND gr.status IN ('draft', 'completed')
+              AND gri.id != OLD.id
+        ) + NEW.quantity_received > (
+            SELECT poi.ordered_quantity
+            FROM purchase_order_items poi
+            WHERE poi.id = NEW.purchase_order_item_id
+        )
+        THEN RAISE(
+            ABORT,
+            'Total received quantity cannot exceed the purchase order quantity'
+        )
+    END;
+END
+
+TRIGGER: trg_goods_receipt_items_require_draft_delete
+TABLE: goods_receipt_items
+CREATE TRIGGER trg_goods_receipt_items_require_draft_delete
+BEFORE DELETE ON goods_receipt_items
+WHEN NOT EXISTS (
+    SELECT 1
+    FROM goods_receipts gr
+    WHERE gr.id = OLD.goods_receipt_id
+      AND gr.status = 'draft'
+)
+BEGIN
+    SELECT RAISE(
+        ABORT,
+        'Receipt items can only be deleted while their receipt is a draft'
+    );
+END
+
+TRIGGER: trg_goods_receipt_items_require_draft_insert
+TABLE: goods_receipt_items
+CREATE TRIGGER trg_goods_receipt_items_require_draft_insert
+BEFORE INSERT ON goods_receipt_items
+WHEN NOT EXISTS (
+    SELECT 1
+    FROM goods_receipts gr
+    WHERE gr.id = NEW.goods_receipt_id
+      AND gr.status = 'draft'
+)
+BEGIN
+    SELECT RAISE(
+        ABORT,
+        'Receipt items can only be added to draft goods receipts'
+    );
+END
+
+TRIGGER: trg_goods_receipt_items_require_draft_update
+TABLE: goods_receipt_items
+CREATE TRIGGER trg_goods_receipt_items_require_draft_update
+BEFORE UPDATE ON goods_receipt_items
+WHEN NOT EXISTS (
+    SELECT 1
+    FROM goods_receipts gr
+    WHERE gr.id = OLD.goods_receipt_id
+      AND gr.status = 'draft'
+)
+OR NOT EXISTS (
+    SELECT 1
+    FROM goods_receipts gr
+    WHERE gr.id = NEW.goods_receipt_id
+      AND gr.status = 'draft'
+)
+BEGIN
+    SELECT RAISE(
+        ABORT,
+        'Receipt items can only be changed while their receipts are drafts'
+    );
+END
+
+TRIGGER: trg_goods_receipts_completed_immutable_delete
+TABLE: goods_receipts
+CREATE TRIGGER trg_goods_receipts_completed_immutable_delete
+BEFORE DELETE ON goods_receipts
+WHEN OLD.status = 'completed'
+BEGIN
+    SELECT RAISE(
+        ABORT,
+        'Completed goods receipts cannot be deleted'
+    );
+END
+
+TRIGGER: trg_goods_receipts_completed_immutable_update
+TABLE: goods_receipts
+CREATE TRIGGER trg_goods_receipts_completed_immutable_update
+BEFORE UPDATE ON goods_receipts
+WHEN OLD.status = 'completed'
+BEGIN
+    SELECT RAISE(
+        ABORT,
+        'Completed goods receipts are immutable'
+    );
+END
+
+TRIGGER: trg_goods_receipts_require_approved_po_insert
+TABLE: goods_receipts
+CREATE TRIGGER trg_goods_receipts_require_approved_po_insert
+BEFORE INSERT ON goods_receipts
+BEGIN
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM purchase_orders po
+            WHERE po.id = NEW.purchase_order_id
+              AND po.supplier_id = NEW.supplier_id
+              AND po.status IN ('approved', 'partially_received')
+        )
+        THEN RAISE(
+            ABORT,
+            'Goods receipts require an approved or partially received purchase order'
+        )
+    END;
+END
+
+TRIGGER: trg_goods_receipts_require_approved_po_update
+TABLE: goods_receipts
+CREATE TRIGGER trg_goods_receipts_require_approved_po_update
+BEFORE UPDATE OF purchase_order_id, supplier_id ON goods_receipts
+BEGIN
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM purchase_orders po
+            WHERE po.id = NEW.purchase_order_id
+              AND po.supplier_id = NEW.supplier_id
+              AND po.status IN ('approved', 'partially_received')
+        )
+        THEN RAISE(
+            ABORT,
+            'Goods receipts require an approved or partially received purchase order'
+        )
+    END;
+END
+
+TRIGGER: trg_goods_receipts_validate_completion
+TABLE: goods_receipts
+CREATE TRIGGER trg_goods_receipts_validate_completion
+BEFORE UPDATE OF status ON goods_receipts
+WHEN NEW.status = 'completed'
+BEGIN
+    SELECT CASE
+        WHEN OLD.status != 'draft'
+        THEN RAISE(
+            ABORT,
+            'Only draft goods receipts can be completed'
+        )
+    END;
+
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM goods_receipt_items gri
+            WHERE gri.goods_receipt_id = OLD.id
+        )
+        THEN RAISE(
+            ABORT,
+            'A goods receipt must contain at least one item before completion'
+        )
+    END;
+
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM purchase_orders po
+            WHERE po.id = NEW.purchase_order_id
+              AND po.status IN ('approved', 'partially_received')
+        )
+        THEN RAISE(
+            ABORT,
+            'Cannot complete a receipt for an ineligible purchase order'
+        )
+    END;
+END
+
+TRIGGER: trg_purchase_order_item_supplier_match_insert
+TABLE: purchase_order_items
+CREATE TRIGGER trg_purchase_order_item_supplier_match_insert
+BEFORE INSERT ON purchase_order_items
+WHEN NEW.supplier_product_id IS NOT NULL
+BEGIN
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM supplier_products sp
+            INNER JOIN purchase_orders po
+                ON po.supplier_id = sp.supplier_id
+            WHERE sp.id = NEW.supplier_product_id
+              AND po.id = NEW.purchase_order_id
+              AND sp.product_id = NEW.product_id
+              AND (
+                    sp.variant_id IS NEW.variant_id
+              )
+        )
+        THEN RAISE(
+            ABORT,
+            'Supplier product does not match purchase order supplier or product'
+        )
+    END;
+END
+
+TRIGGER: trg_purchase_order_item_supplier_match_update
+TABLE: purchase_order_items
+CREATE TRIGGER trg_purchase_order_item_supplier_match_update
+BEFORE UPDATE OF
+    purchase_order_id,
+    product_id,
+    variant_id,
+    supplier_product_id
+ON purchase_order_items
+WHEN NEW.supplier_product_id IS NOT NULL
+BEGIN
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM supplier_products sp
+            INNER JOIN purchase_orders po
+                ON po.supplier_id = sp.supplier_id
+            WHERE sp.id = NEW.supplier_product_id
+              AND po.id = NEW.purchase_order_id
+              AND sp.product_id = NEW.product_id
+              AND (
+                    sp.variant_id IS NEW.variant_id
+              )
+        )
+        THEN RAISE(
+            ABORT,
+            'Supplier product does not match purchase order supplier or product'
+        )
+    END;
+END
+
+TRIGGER: trg_purchase_order_items_protect_receipt_delete
+TABLE: purchase_order_items
+CREATE TRIGGER trg_purchase_order_items_protect_receipt_delete
+BEFORE DELETE ON purchase_order_items
+WHEN EXISTS (
+    SELECT 1
+    FROM goods_receipt_items gri
+    WHERE gri.purchase_order_item_id = OLD.id
+)
+BEGIN
+    SELECT RAISE(
+        ABORT,
+        'Purchase order items with receipt history cannot be deleted'
+    );
+END
+
+TRIGGER: trg_purchase_order_items_protect_receipt_history
+TABLE: purchase_order_items
+CREATE TRIGGER trg_purchase_order_items_protect_receipt_history
+BEFORE UPDATE OF
+    purchase_order_id,
+    product_id,
+    variant_id,
+    supplier_product_id,
+    product_name_snapshot,
+    sku_snapshot,
+    variant_name_snapshot,
+    ordered_quantity,
+    unit_cost_paisa,
+    discount_paisa,
+    tax_paisa,
+    line_total_paisa
+ON purchase_order_items
+WHEN EXISTS (
+    SELECT 1
+    FROM goods_receipt_items gri
+    WHERE gri.purchase_order_item_id = OLD.id
+)
+BEGIN
+    SELECT RAISE(
+        ABORT,
+        'Purchase order item details cannot be changed after receipt history exists'
+    );
+END
+
+TRIGGER: trg_purchase_orders_protect_active_receipts
+TABLE: purchase_orders
+CREATE TRIGGER trg_purchase_orders_protect_active_receipts
+BEFORE UPDATE OF status ON purchase_orders
+WHEN OLD.status <> NEW.status
+AND (
+    (
+        NEW.status = 'cancelled'
+        AND EXISTS (
+            SELECT 1
+            FROM goods_receipts
+            WHERE purchase_order_id = OLD.id
+              AND status IN ('draft', 'completed')
+        )
+    )
+    OR
+    (
+        NEW.status = 'closed'
+        AND (
+            OLD.status <> 'fully_received'
+            OR EXISTS (
+                SELECT 1
+                FROM goods_receipts
+                WHERE purchase_order_id = OLD.id
+                  AND status = 'draft'
+            )
+        )
+    )
+)
+BEGIN
+    SELECT RAISE(
+        ABORT,
+        'Purchase order cannot be cancelled or closed in its current receipt state'
+    );
+END
+
+TRIGGER: trg_purchase_orders_validate_fully_received
+TABLE: purchase_orders
+CREATE TRIGGER trg_purchase_orders_validate_fully_received
+BEFORE UPDATE OF status ON purchase_orders
+WHEN NEW.status = 'fully_received'
+BEGIN
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM purchase_order_items poi
+            WHERE poi.purchase_order_id = NEW.id
+        )
+        THEN RAISE(
+            ABORT,
+            'A purchase order without items cannot be fully received'
+        )
+    END;
+
+    SELECT CASE
+        WHEN EXISTS (
+            SELECT 1
+            FROM purchase_order_items poi
+            WHERE poi.purchase_order_id = NEW.id
+              AND poi.received_quantity < poi.ordered_quantity
+        )
+        THEN RAISE(
+            ABORT,
+            'All purchase order items must be fully received before closing as fully received'
+        )
+    END;
+END

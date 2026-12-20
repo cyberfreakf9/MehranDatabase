@@ -1,0 +1,226 @@
+MIGRATION 026 - ACCESS AND AUDIT INSPECTION
+============================================
+
+========== users ==========
+CREATE TABLE users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    full_name TEXT NOT NULL,
+    email TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    phone TEXT,
+    password_hash TEXT NOT NULL,
+
+    role_id INTEGER NOT NULL,
+
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active', 'inactive', 'suspended')),
+
+    email_verified_at TEXT,
+    phone_verified_at TEXT,
+    last_login_at TEXT,
+
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    deleted_at TEXT,
+
+    FOREIGN KEY (role_id)
+        REFERENCES roles(id) ON DELETE RESTRICT
+)
+
+========== roles ==========
+CREATE TABLE roles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    description TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+)
+
+========== permissions ==========
+CREATE TABLE permissions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    description TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+)
+
+========== role_permissions ==========
+CREATE TABLE role_permissions (
+    role_id INTEGER NOT NULL,
+    permission_id INTEGER NOT NULL,
+
+    PRIMARY KEY (role_id, permission_id),
+
+    FOREIGN KEY (role_id)
+        REFERENCES roles(id) ON DELETE CASCADE,
+
+    FOREIGN KEY (permission_id)
+        REFERENCES permissions(id) ON DELETE CASCADE
+)
+
+========== admin_audit_logs ==========
+TABLE NOT FOUND
+
+========== schema_migrations ==========
+CREATE TABLE schema_migrations (
+      version TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+
+========== EXISTING PERMISSIONS ==========
+{
+  "columns": [
+    {
+      "cid": 0,
+      "name": "id",
+      "type": "INTEGER",
+      "notnull": 0,
+      "dflt_value": null,
+      "pk": 1
+    },
+    {
+      "cid": 1,
+      "name": "name",
+      "type": "TEXT",
+      "notnull": 1,
+      "dflt_value": null,
+      "pk": 0
+    },
+    {
+      "cid": 2,
+      "name": "description",
+      "type": "TEXT",
+      "notnull": 0,
+      "dflt_value": null,
+      "pk": 0
+    },
+    {
+      "cid": 3,
+      "name": "created_at",
+      "type": "TEXT",
+      "notnull": 1,
+      "dflt_value": "datetime('now')",
+      "pk": 0
+    }
+  ],
+  "rows": [
+    {
+      "id": 1,
+      "name": "dashboard.view",
+      "description": "View dashboard",
+      "created_at": "2026-12-14 11:22:35"
+    },
+    {
+      "id": 2,
+      "name": "products.view",
+      "description": "View products",
+      "created_at": "2026-12-14 11:22:35"
+    },
+    {
+      "id": 3,
+      "name": "products.create",
+      "description": "Create products",
+      "created_at": "2026-12-14 11:22:35"
+    },
+    {
+      "id": 4,
+      "name": "products.update",
+      "description": "Update products",
+      "created_at": "2026-12-14 11:22:35"
+    },
+    {
+      "id": 5,
+      "name": "products.delete",
+      "description": "Archive products",
+      "created_at": "2026-12-14 11:22:35"
+    },
+    {
+      "id": 6,
+      "name": "categories.manage",
+      "description": "Manage product categories",
+      "created_at": "2026-12-14 11:22:35"
+    },
+    {
+      "id": 7,
+      "name": "brands.manage",
+      "description": "Manage product brands",
+      "created_at": "2026-12-14 11:22:35"
+    },
+    {
+      "id": 8,
+      "name": "orders.view",
+      "description": "View orders",
+      "created_at": "2026-12-14 11:22:35"
+    },
+    {
+      "id": 9,
+      "name": "orders.manage",
+      "description": "Manage orders",
+      "created_at": "2026-12-14 11:22:35"
+    },
+    {
+      "id": 10,
+      "name": "orders.cancel",
+      "description": "Cancel orders",
+      "created_at": "2026-12-14 11:22:35"
+    },
+    {
+      "id": 11,
+      "name": "users.view",
+      "description": "View users",
+      "created_at": "2026-12-14 11:22:35"
+    },
+    {
+      "id": 12,
+      "name": "users.manage",
+      "description": "Manage users",
+      "created_at": "2026-12-14 11:22:35"
+    },
+    {
+      "id": 13,
+      "name": "inventory.view",
+      "description": "View inventory",
+      "created_at": "2026-12-14 11:22:35"
+    },
+    {
+      "id": 14,
+      "name": "inventory.manage",
+      "description": "Manage inventory",
+      "created_at": "2026-12-14 11:22:35"
+    },
+    {
+      "id": 15,
+      "name": "customers.view",
+      "description": "View customer records",
+      "created_at": "2026-12-14 11:22:35"
+    },
+    {
+      "id": 16,
+      "name": "customers.manage",
+      "description": "Manage customer records",
+      "created_at": "2026-12-14 11:22:35"
+    },
+    {
+      "id": 17,
+      "name": "reports.view",
+      "description": "View reports",
+      "created_at": "2026-12-14 11:22:35"
+    },
+    {
+      "id": 18,
+      "name": "settings.manage",
+      "description": "Manage store settings",
+      "created_at": "2026-12-14 11:22:35"
+    },
+    {
+      "id": 19,
+      "name": "reviews.manage",
+      "description": "Moderate product reviews",
+      "created_at": "2026-12-14 11:22:35"
+    },
+    {
+      "id": 20,
+      "name": "coupons.manage",
+      "description": "Manage discount coupons",
+      "created_at": "2026-12-14 11:22:35"
+    }
+  ]
+}
