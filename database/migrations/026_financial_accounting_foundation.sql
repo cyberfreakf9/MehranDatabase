@@ -1,4 +1,4 @@
-﻿-- ============================================================
+-- ============================================================
 -- MIGRATION 026
 -- FINANCIAL ACCOUNTING FOUNDATION
 -- ============================================================
@@ -199,6 +199,7 @@ CREATE TABLE chart_of_accounts (
             OR control_type IN (
                 'accounts_receivable',
                 'accounts_payable',
+                'goods_received_not_invoiced',
                 'inventory',
                 'tax_payable',
                 'tax_receivable',
@@ -998,6 +999,23 @@ BEGIN
 END;
 
 
+-- Source document references cannot change after a journal is posted.
+
+CREATE TRIGGER trg_journal_entries_posted_source_reference_immutable
+BEFORE UPDATE OF reference_type, reference_id ON journal_entries
+WHEN OLD.status = 'posted'
+     AND (
+         NEW.reference_type IS NOT OLD.reference_type
+         OR NEW.reference_id IS NOT OLD.reference_id
+     )
+BEGIN
+    SELECT RAISE(
+        ABORT,
+        'Posted journal source references cannot be changed'
+    );
+END;
+
+
 -- Reversal references cannot be changed after creation.
 
 CREATE TRIGGER trg_journal_entries_reversal_reference_immutable
@@ -1691,6 +1709,11 @@ FROM (
     UNION ALL
     SELECT '2120', 'Tax Payable', 'liability', 'credit',
            'tax_payable', '2100'
+
+    UNION ALL
+    SELECT '2130', 'Goods Received Not Invoiced',
+           'liability', 'credit',
+           'goods_received_not_invoiced', '2100'
 ) AS seed
 INNER JOIN chart_of_accounts parent
     ON parent.account_code = seed.parent_code;
@@ -1945,4 +1968,782 @@ WHERE account_code = '1112'
 -- ============================================================
 -- END OF SECTION 2B
 -- ============================================================
+
+
+-- ============================================================
+-- SECTION 2C: ACCOUNTING SOURCE LINKS
+-- ============================================================
+-- Links each eligible operational accounting event to exactly
+-- one posted journal entry.
+--
+-- Operational tables remain the source of truth.
+-- Polymorphic source references are validated by triggers.
+-- ============================================================
+
+CREATE TABLE accounting_source_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    source_type TEXT NOT NULL
+        CHECK (
+            source_type IN (
+                'invoice',
+                'payment',
+                'refund',
+                'goods_receipt',
+                'supplier_bill'
+            )
+        ),
+
+    source_id INTEGER NOT NULL
+        CHECK (source_id > 0),
+
+    event_type TEXT NOT NULL
+        CHECK (
+            (source_type = 'invoice'
+                AND event_type = 'invoice_issued')
+            OR
+            (source_type = 'payment'
+                AND event_type IN (
+                    'payment_succeeded',
+                    'bank_transfer_verified',
+                    'cod_collected'
+                ))
+            OR
+            (source_type = 'refund'
+                AND event_type = 'refund_succeeded')
+            OR
+            (source_type = 'goods_receipt'
+                AND event_type = 'goods_receipt_completed')
+            OR
+            (source_type = 'supplier_bill'
+                AND event_type = 'supplier_bill_approved')
+        ),
+
+    journal_entry_id INTEGER NOT NULL UNIQUE,
+
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    UNIQUE (source_type, source_id),
+
+    FOREIGN KEY (journal_entry_id)
+        REFERENCES journal_entries(id)
+        ON DELETE RESTRICT
+);
+
+
+CREATE INDEX idx_accounting_source_links_source
+ON accounting_source_links(source_type, source_id);
+
+
+CREATE INDEX idx_accounting_source_links_event
+ON accounting_source_links(event_type);
+
+
+-- A source link may only point to a posted journal with the
+-- correct accounting source and an eligible operational event.
+
+CREATE TRIGGER trg_accounting_source_links_validate_insert
+BEFORE INSERT ON accounting_source_links
+BEGIN
+
+    -- Journal must exist, be posted, and have the correct source.
+
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM journal_entries je
+            WHERE je.id = NEW.journal_entry_id
+              AND je.status = 'posted'
+              AND (
+                    (NEW.source_type = 'invoice'
+                        AND je.entry_source = 'sales'
+                        AND je.reference_type = 'invoice'
+                        AND je.reference_id = NEW.source_id)
+                 OR (NEW.source_type = 'payment'
+                        AND je.entry_source = 'payment'
+                        AND je.reference_type = 'payment'
+                        AND je.reference_id = NEW.source_id)
+                 OR (NEW.source_type = 'refund'
+                        AND je.entry_source = 'refund'
+                        AND je.reference_type = 'refund'
+                        AND je.reference_id = NEW.source_id)
+                 OR (NEW.source_type = 'goods_receipt'
+                        AND je.entry_source = 'purchase'
+                        AND je.reference_type = 'goods_receipt'
+                        AND je.reference_id = NEW.source_id)
+                 OR (NEW.source_type = 'supplier_bill'
+                        AND je.entry_source = 'purchase'
+                        AND je.reference_type = 'supplier_bill'
+                        AND je.reference_id = NEW.source_id)
+              )
+        )
+        THEN RAISE(
+            ABORT,
+            'Source link requires a posted journal with matching entry source'
+        )
+    END;
+
+
+    -- Invoice must exist and have been issued.
+
+    SELECT CASE
+        WHEN NEW.source_type = 'invoice'
+         AND NOT EXISTS (
+            SELECT 1
+            FROM invoices i
+            WHERE i.id = NEW.source_id
+              AND i.invoice_status = 'issued'
+        )
+        THEN RAISE(
+            ABORT,
+            'Only issued invoices can be linked to accounting'
+        )
+    END;
+
+
+    -- Payment must be successful and have its matching
+    -- immutable payment event.
+
+    SELECT CASE
+        WHEN NEW.source_type = 'payment'
+         AND NOT EXISTS (
+            SELECT 1
+            FROM payments p
+            INNER JOIN payment_events pe
+                ON pe.payment_id = p.id
+          WHERE p.id = NEW.source_id
+  AND p.payment_status = 'succeeded'
+  AND pe.event_type = NEW.event_type
+  AND pe.refund_id IS NULL
+  AND (
+        (p.payment_method = 'online'
+            AND NEW.event_type = 'payment_succeeded')
+     OR (p.payment_method = 'bank_transfer'
+            AND NEW.event_type = 'bank_transfer_verified')
+     OR (p.payment_method = 'cod'
+            AND NEW.event_type = 'cod_collected')
+  )
+        )
+        THEN RAISE(
+            ABORT,
+            'Payment must be successful and have its matching payment event'
+        )
+    END;
+
+
+    -- Refund must be successful and have a matching
+    -- immutable refund-success event.
+
+    SELECT CASE
+        WHEN NEW.source_type = 'refund'
+         AND NOT EXISTS (
+            SELECT 1
+            FROM refunds r
+            INNER JOIN payment_events pe
+                ON pe.refund_id = r.id
+               AND pe.payment_id = r.payment_id
+            WHERE r.id = NEW.source_id
+              AND r.refund_status = 'succeeded'
+              AND pe.event_type = 'refund_succeeded'
+        )
+        THEN RAISE(
+            ABORT,
+            'Refund must be successful and have its matching refund event'
+        )
+    END;
+
+
+    -- Only completed goods receipts can be accounted for.
+
+    SELECT CASE
+        WHEN NEW.source_type = 'goods_receipt'
+         AND NOT EXISTS (
+            SELECT 1
+            FROM goods_receipts gr
+            WHERE gr.id = NEW.source_id
+              AND gr.status = 'completed'
+        )
+        THEN RAISE(
+            ABORT,
+            'Only completed goods receipts can be linked to accounting'
+        )
+    END;
+
+
+    -- Supplier bills must exist and be approved.
+
+    SELECT CASE
+        WHEN NEW.source_type = 'supplier_bill'
+         AND NOT EXISTS (
+            SELECT 1
+            FROM supplier_bills sb
+            WHERE sb.id = NEW.source_id
+              AND sb.status = 'approved'
+        )
+        THEN RAISE(
+            ABORT,
+            'Only approved supplier bills can be linked to accounting'
+        )
+    END;
+
+END;
+
+
+-- Source links cannot be changed after creation.
+
+CREATE TRIGGER trg_accounting_source_links_prevent_update
+BEFORE UPDATE ON accounting_source_links
+BEGIN
+    SELECT RAISE(
+        ABORT,
+        'Accounting source links are immutable'
+    );
+END;
+
+
+-- Source links cannot be deleted.
+
+CREATE TRIGGER trg_accounting_source_links_prevent_delete
+BEFORE DELETE ON accounting_source_links
+BEGIN
+    SELECT RAISE(
+        ABORT,
+        'Accounting source links cannot be deleted'
+    );
+END;
+
+
+
+-- ============================================================
+-- SECTION 2D: SUPPLIER BILLS
+-- ============================================================
+
+-- Supplier invoices are recorded against accepted goods.
+-- Payment status and outstanding balances will be derived
+-- from supplier payment allocations in a later section.
+
+CREATE TABLE supplier_bills (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    bill_number TEXT NOT NULL UNIQUE,
+
+    supplier_id INTEGER NOT NULL,
+
+    supplier_invoice_number TEXT NOT NULL,
+
+    bill_date TEXT NOT NULL,
+    due_date TEXT,
+
+    currency_code TEXT NOT NULL DEFAULT 'PKR',
+
+    subtotal_paisa INTEGER NOT NULL DEFAULT 0
+        CHECK (subtotal_paisa >= 0),
+
+    discount_paisa INTEGER NOT NULL DEFAULT 0
+        CHECK (
+            discount_paisa >= 0
+            AND discount_paisa <= subtotal_paisa
+        ),
+
+    tax_paisa INTEGER NOT NULL DEFAULT 0
+        CHECK (tax_paisa >= 0),
+
+    shipping_cost_paisa INTEGER NOT NULL DEFAULT 0
+        CHECK (shipping_cost_paisa >= 0),
+
+    other_charges_paisa INTEGER NOT NULL DEFAULT 0
+        CHECK (other_charges_paisa >= 0),
+
+    grand_total_paisa INTEGER NOT NULL DEFAULT 0
+        CHECK (
+            grand_total_paisa =
+                subtotal_paisa
+                - discount_paisa
+                + tax_paisa
+                + shipping_cost_paisa
+                + other_charges_paisa
+        ),
+
+    status TEXT NOT NULL DEFAULT 'draft'
+        CHECK (status IN ('draft', 'approved', 'voided')),
+
+    notes TEXT,
+
+    created_by INTEGER NOT NULL,
+    approved_by INTEGER,
+    approved_at TEXT,
+
+    voided_by INTEGER,
+    voided_at TEXT,
+
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    UNIQUE (supplier_id, supplier_invoice_number),
+
+    CHECK (length(trim(bill_number)) > 0),
+    CHECK (length(trim(supplier_invoice_number)) > 0),
+    CHECK (length(trim(currency_code)) > 0),
+
+    CHECK (
+        (status = 'draft'
+            AND approved_by IS NULL
+            AND approved_at IS NULL
+            AND voided_by IS NULL
+            AND voided_at IS NULL)
+
+        OR
+
+        (status = 'approved'
+            AND approved_by IS NOT NULL
+            AND approved_at IS NOT NULL
+            AND voided_by IS NULL
+            AND voided_at IS NULL)
+
+        OR
+
+        (status = 'voided'
+            AND approved_by IS NULL
+            AND approved_at IS NULL
+            AND voided_by IS NOT NULL
+            AND voided_at IS NOT NULL)
+    ),
+
+    FOREIGN KEY (supplier_id)
+        REFERENCES suppliers(id)
+        ON DELETE RESTRICT,
+
+    FOREIGN KEY (created_by)
+        REFERENCES users(id)
+        ON DELETE RESTRICT,
+
+    FOREIGN KEY (approved_by)
+        REFERENCES users(id)
+        ON DELETE RESTRICT,
+
+    FOREIGN KEY (voided_by)
+        REFERENCES users(id)
+        ON DELETE RESTRICT
+);
+
+
+CREATE TABLE supplier_bill_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    supplier_bill_id INTEGER NOT NULL,
+
+    goods_receipt_item_id INTEGER NOT NULL,
+
+    quantity_billed INTEGER NOT NULL
+        CHECK (quantity_billed > 0),
+
+    unit_cost_paisa INTEGER NOT NULL
+        CHECK (unit_cost_paisa >= 0),
+
+    discount_paisa INTEGER NOT NULL DEFAULT 0
+        CHECK (
+            discount_paisa >= 0
+            AND discount_paisa <=
+                quantity_billed * unit_cost_paisa
+        ),
+
+    tax_paisa INTEGER NOT NULL DEFAULT 0
+        CHECK (tax_paisa >= 0),
+
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    UNIQUE (supplier_bill_id, goods_receipt_item_id),
+
+    FOREIGN KEY (supplier_bill_id)
+        REFERENCES supplier_bills(id)
+        ON DELETE RESTRICT,
+
+    FOREIGN KEY (goods_receipt_item_id)
+        REFERENCES goods_receipt_items(id)
+        ON DELETE RESTRICT
+);
+
+
+CREATE INDEX idx_supplier_bills_supplier
+ON supplier_bills(supplier_id, bill_date);
+
+CREATE INDEX idx_supplier_bills_status
+ON supplier_bills(status, bill_date);
+
+CREATE INDEX idx_supplier_bill_items_bill
+ON supplier_bill_items(supplier_bill_id);
+
+CREATE INDEX idx_supplier_bill_items_receipt
+ON supplier_bill_items(goods_receipt_item_id);
+
+
+-- ============================================================
+-- SECTION 2D: SUPPLIER BILL SAFEGUARDS
+-- ============================================================
+
+
+-- Bills must be created as drafts.
+CREATE TRIGGER trg_supplier_bills_insert_draft_only
+BEFORE INSERT ON supplier_bills
+WHEN NEW.status <> 'draft'
+BEGIN
+    SELECT RAISE(ABORT, 'Supplier bills must be created as drafts');
+END;
+
+
+-- Currency codes must contain exactly three characters.
+CREATE TRIGGER trg_supplier_bills_validate_currency_insert
+BEFORE INSERT ON supplier_bills
+WHEN length(trim(NEW.currency_code)) <> 3
+BEGIN
+    SELECT RAISE(ABORT, 'Supplier bill currency must be a three-character code');
+END;
+
+
+CREATE TRIGGER trg_supplier_bills_validate_currency_update
+BEFORE UPDATE OF currency_code ON supplier_bills
+WHEN length(trim(NEW.currency_code)) <> 3
+BEGIN
+    SELECT RAISE(ABORT, 'Supplier bill currency must be a three-character code');
+END;
+
+
+-- Only draft bills may be edited.
+CREATE TRIGGER trg_supplier_bills_prevent_update_after_finalization
+BEFORE UPDATE ON supplier_bills
+WHEN OLD.status <> 'draft'
+BEGIN
+    SELECT RAISE(ABORT, 'Finalized supplier bills cannot be modified');
+END;
+
+
+-- Bills are retained for audit purposes.
+CREATE TRIGGER trg_supplier_bills_prevent_delete
+BEFORE DELETE ON supplier_bills
+BEGIN
+    SELECT RAISE(ABORT, 'Supplier bills cannot be deleted');
+END;
+
+
+-- A bill can only be approved or voided from draft.
+CREATE TRIGGER trg_supplier_bills_validate_status_transition
+BEFORE UPDATE OF status ON supplier_bills
+WHEN NEW.status <> OLD.status
+ AND NOT (
+     OLD.status = 'draft'
+     AND NEW.status IN ('approved', 'voided')
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'Invalid supplier bill status transition');
+END;
+
+
+-- ------------------------------------------------------------
+-- BILL ITEM INSERT VALIDATION
+-- ------------------------------------------------------------
+
+CREATE TRIGGER trg_supplier_bill_items_validate_insert
+BEFORE INSERT ON supplier_bill_items
+BEGIN
+
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM supplier_bills AS bill
+            WHERE bill.id = NEW.supplier_bill_id
+              AND bill.status = 'draft'
+        )
+        THEN RAISE(ABORT, 'Bill items can only be added to draft bills')
+    END;
+
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM goods_receipt_items AS item
+            JOIN goods_receipts AS receipt
+              ON receipt.id = item.goods_receipt_id
+             AND receipt.purchase_order_id = item.purchase_order_id
+            JOIN purchase_orders AS po
+              ON po.id = receipt.purchase_order_id
+             AND po.supplier_id = receipt.supplier_id
+            JOIN supplier_bills AS bill
+              ON bill.id = NEW.supplier_bill_id
+            WHERE item.id = NEW.goods_receipt_item_id
+              AND receipt.status = 'completed'
+              AND receipt.supplier_id = bill.supplier_id
+              AND po.currency_code = bill.currency_code
+        )
+        THEN RAISE(
+            ABORT,
+            'Bill item requires a completed receipt from the same supplier and currency'
+        )
+    END;
+
+    SELECT CASE
+        WHEN NEW.quantity_billed > (
+            SELECT item.quantity_accepted
+            FROM goods_receipt_items AS item
+            WHERE item.id = NEW.goods_receipt_item_id
+        )
+        THEN RAISE(
+            ABORT,
+            'Billed quantity cannot exceed accepted receipt quantity'
+        )
+    END;
+
+END;
+
+
+-- ------------------------------------------------------------
+-- BILL ITEM UPDATE VALIDATION
+-- ------------------------------------------------------------
+
+CREATE TRIGGER trg_supplier_bill_items_validate_update
+BEFORE UPDATE ON supplier_bill_items
+BEGIN
+
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM supplier_bills AS bill
+            WHERE bill.id = OLD.supplier_bill_id
+              AND bill.status = 'draft'
+        )
+        THEN RAISE(ABORT, 'Only draft bill items can be modified')
+    END;
+
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM supplier_bills AS bill
+            WHERE bill.id = NEW.supplier_bill_id
+              AND bill.status = 'draft'
+        )
+        THEN RAISE(ABORT, 'Bill items can only belong to draft bills')
+    END;
+
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM goods_receipt_items AS item
+            JOIN goods_receipts AS receipt
+              ON receipt.id = item.goods_receipt_id
+             AND receipt.purchase_order_id = item.purchase_order_id
+            JOIN purchase_orders AS po
+              ON po.id = receipt.purchase_order_id
+             AND po.supplier_id = receipt.supplier_id
+            JOIN supplier_bills AS bill
+              ON bill.id = NEW.supplier_bill_id
+            WHERE item.id = NEW.goods_receipt_item_id
+              AND receipt.status = 'completed'
+              AND receipt.supplier_id = bill.supplier_id
+              AND po.currency_code = bill.currency_code
+        )
+        THEN RAISE(
+            ABORT,
+            'Bill item requires a completed receipt from the same supplier and currency'
+        )
+    END;
+
+    SELECT CASE
+        WHEN NEW.quantity_billed > (
+            SELECT item.quantity_accepted
+            FROM goods_receipt_items AS item
+            WHERE item.id = NEW.goods_receipt_item_id
+        )
+        THEN RAISE(
+            ABORT,
+            'Billed quantity cannot exceed accepted receipt quantity'
+        )
+    END;
+
+END;
+
+
+-- ------------------------------------------------------------
+-- BILL ITEM DELETE VALIDATION
+-- ------------------------------------------------------------
+
+CREATE TRIGGER trg_supplier_bill_items_prevent_delete
+BEFORE DELETE ON supplier_bill_items
+WHEN NOT EXISTS (
+    SELECT 1
+    FROM supplier_bills AS bill
+    WHERE bill.id = OLD.supplier_bill_id
+      AND bill.status = 'draft'
+)
+BEGIN
+    SELECT RAISE(ABORT, 'Only draft bill items can be deleted');
+END;
+
+
+-- ------------------------------------------------------------
+-- APPROVAL VALIDATION
+-- ------------------------------------------------------------
+
+CREATE TRIGGER trg_supplier_bills_validate_approval
+BEFORE UPDATE OF status ON supplier_bills
+WHEN OLD.status = 'draft'
+ AND NEW.status = 'approved'
+BEGIN
+
+    -- Approval metadata is mandatory.
+
+    SELECT CASE
+        WHEN NEW.approved_by IS NULL
+          OR NEW.approved_at IS NULL
+        THEN RAISE(ABORT, 'Supplier bill approval metadata is required')
+    END;
+
+
+    -- At least one bill item is required.
+
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM supplier_bill_items
+            WHERE supplier_bill_id = NEW.id
+        )
+        THEN RAISE(ABORT, 'Supplier bill requires at least one item')
+    END;
+
+
+    -- Header totals must exactly match bill lines.
+
+    SELECT CASE
+        WHEN NEW.subtotal_paisa <> (
+            SELECT COALESCE(
+                SUM(quantity_billed * unit_cost_paisa),
+                0
+            )
+            FROM supplier_bill_items
+            WHERE supplier_bill_id = NEW.id
+        )
+        THEN RAISE(ABORT, 'Supplier bill subtotal does not match its items')
+    END;
+
+    SELECT CASE
+        WHEN NEW.discount_paisa <> (
+            SELECT COALESCE(SUM(discount_paisa), 0)
+            FROM supplier_bill_items
+            WHERE supplier_bill_id = NEW.id
+        )
+        THEN RAISE(ABORT, 'Supplier bill discount does not match its items')
+    END;
+
+    SELECT CASE
+        WHEN NEW.tax_paisa <> (
+            SELECT COALESCE(SUM(tax_paisa), 0)
+            FROM supplier_bill_items
+            WHERE supplier_bill_id = NEW.id
+        )
+        THEN RAISE(ABORT, 'Supplier bill tax does not match its items')
+    END;
+
+
+    -- Every receipt must already have its canonical
+    -- completed-goods-receipt accounting source link.
+
+    SELECT CASE
+        WHEN EXISTS (
+            SELECT 1
+            FROM supplier_bill_items AS bill_item
+            JOIN goods_receipt_items AS receipt_item
+              ON receipt_item.id = bill_item.goods_receipt_item_id
+            WHERE bill_item.supplier_bill_id = NEW.id
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM accounting_source_links AS source_link
+                  WHERE source_link.source_type = 'goods_receipt'
+                    AND source_link.source_id = receipt_item.goods_receipt_id
+                    AND source_link.event_type = 'goods_receipt_completed'
+              )
+        )
+        THEN RAISE(
+            ABORT,
+            'Goods receipt must be accounted for before supplier bill approval'
+        )
+    END;
+
+
+    -- Approved bills cannot collectively exceed accepted quantities.
+
+    SELECT CASE
+        WHEN EXISTS (
+            SELECT 1
+            FROM supplier_bill_items AS current_item
+            JOIN goods_receipt_items AS receipt_item
+              ON receipt_item.id = current_item.goods_receipt_item_id
+            WHERE current_item.supplier_bill_id = NEW.id
+              AND current_item.quantity_billed
+                + COALESCE((
+                    SELECT SUM(previous_item.quantity_billed)
+                    FROM supplier_bill_items AS previous_item
+                    JOIN supplier_bills AS previous_bill
+                      ON previous_bill.id = previous_item.supplier_bill_id
+                    WHERE previous_item.goods_receipt_item_id =
+                          current_item.goods_receipt_item_id
+                      AND previous_bill.status = 'approved'
+                      AND previous_bill.id <> NEW.id
+                ), 0)
+                > receipt_item.quantity_accepted
+        )
+        THEN RAISE(
+            ABORT,
+            'Approved bills cannot exceed accepted receipt quantities'
+        )
+    END;
+
+
+    -- A posted purchase journal with the exact bill reference
+    -- must exist before approval.
+
+    SELECT CASE
+        WHEN (
+            SELECT COUNT(*)
+            FROM journal_entries AS journal
+            WHERE journal.entry_source = 'purchase'
+              AND journal.reference_type = 'supplier_bill'
+              AND journal.reference_id = NEW.id
+              AND journal.status = 'posted'
+        ) <> 1
+        THEN RAISE(
+            ABORT,
+            'Exactly one matching posted supplier bill journal is required'
+        )
+    END;
+
+END;
+
+
+
+
+
+-- Automatically create the immutable accounting source link
+-- immediately after successful supplier bill approval.
+
+CREATE TRIGGER trg_supplier_bills_create_accounting_source_link
+AFTER UPDATE OF status ON supplier_bills
+WHEN OLD.status = 'draft'
+ AND NEW.status = 'approved'
+BEGIN
+    INSERT INTO accounting_source_links (
+        source_type,
+        source_id,
+        event_type,
+        journal_entry_id
+    )
+    SELECT
+        'supplier_bill',
+        NEW.id,
+        'supplier_bill_approved',
+        journal.id
+    FROM journal_entries AS journal
+    WHERE journal.entry_source = 'purchase'
+      AND journal.reference_type = 'supplier_bill'
+      AND journal.reference_id = NEW.id
+      AND journal.status = 'posted';
+END;
+
+-- End of Section 2D supplier bill safeguards.
 

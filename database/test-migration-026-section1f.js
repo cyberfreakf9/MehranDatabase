@@ -182,20 +182,20 @@ try {
 
     // Initial leaf accounts.
     const cash = createAccount(
-        '1000', 'Cash Account'
+        '98001', 'Cash Account'
     );
 
     const income = createAccount(
-        '4000', 'Sales Income', 'income', 'credit'
+        '98002', 'Sales Income', 'income', 'credit'
     );
 
     // Existing parent account and its child.
     const existingParent = createAccount(
-        '1100', 'Existing Asset Group'
+        '98003', 'Existing Asset Group'
     );
 
     createAccount(
-        '1110', 'Existing Asset Leaf',
+        '98004', 'Existing Asset Leaf',
         'asset', 'debit', existingParent
     );
 
@@ -242,7 +242,7 @@ try {
     // 3. Existing draft journal must be rechecked before posting.
     test('Posting rejects a journal whose account later becomes a parent', () => {
         const leaf = createAccount(
-            '1200', 'Future Parent Account'
+            '98005', 'Future Parent Account'
         );
 
         const journal = createJournal(
@@ -255,7 +255,7 @@ try {
 
         // Draft-only history must not prevent adding a child.
         createAccount(
-            '1210',
+            '98006',
             'New Child Account',
             'asset',
             'debit',
@@ -283,7 +283,7 @@ try {
     // 4. An account with posted history cannot receive a new child.
     test('New child insert is rejected under an account with posted history', () => {
         const protectedParent = createAccount(
-            '1300', 'Posted History Account'
+            '98007', 'Posted History Account'
         );
 
         const journal = createJournal(
@@ -298,7 +298,7 @@ try {
 
         expectFailure(
             () => createAccount(
-                '1310',
+                '98008',
                 'Forbidden Child Account',
                 'asset',
                 'debit',
@@ -312,11 +312,11 @@ try {
     //    that already has posted journal history.
     test('Parent update is rejected when target account has posted history', () => {
         const protectedParent = createAccount(
-            '1400', 'Protected Target Parent'
+            '98009', 'Protected Target Parent'
         );
 
         const movableAccount = createAccount(
-            '1500', 'Movable Account'
+            '98010', 'Movable Account'
         );
 
         const journal = createJournal(
@@ -364,11 +364,11 @@ try {
     //    may receive a child.
     test('Account without posted history can receive a child', () => {
         const parent = createAccount(
-            '1600', 'Unposted Parent Account'
+            '98011', 'Unposted Parent Account'
         );
 
         const child = createAccount(
-            '1610',
+            '98012',
             'Allowed Child Account',
             'asset',
             'debit',
@@ -390,11 +390,11 @@ try {
     //    may be moved under another eligible parent.
     test('Account can be moved under a parent without posted history', () => {
         const parent = createAccount(
-            '1700', 'Eligible Parent'
+            '98013', 'Eligible Parent'
         );
 
         const child = createAccount(
-            '1800', 'Movable Child'
+            '98014', 'Movable Child'
         );
 
         db.prepare(`

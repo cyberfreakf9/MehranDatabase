@@ -88,10 +88,7 @@ try {
         WHERE period_code = 'TEST-2026'
     `).get().id;
 
-    // Account 1: ordinary cash account.
-    // Account 2: ordinary income account.
-    // Account 3: active account that prohibits manual posting.
-    // Account 4: inactive account.
+    // Capture actual account IDs because the migration seeds chart accounts.
     const insertAccount = db.prepare(`
         INSERT INTO chart_of_accounts (
             account_code,
@@ -104,21 +101,21 @@ try {
         VALUES (?, ?, ?, ?, ?, ?)
     `);
 
-    insertAccount.run(
-        '1000', 'Cash Account', 'asset', 'debit', 1, 'active'
-    );
+    const cashAccountId = insertAccount.run(
+        '88001', 'Cash Account', 'asset', 'debit', 1, 'active'
+    ).lastInsertRowid;
 
-    insertAccount.run(
-        '4000', 'Sales Income', 'income', 'credit', 1, 'active'
-    );
+    const incomeAccountId = insertAccount.run(
+        '88002', 'Sales Income', 'income', 'credit', 1, 'active'
+    ).lastInsertRowid;
 
-    insertAccount.run(
-        '9000', 'System Control Account', 'liability', 'credit', 0, 'active'
-    );
+    const restrictedAccountId = insertAccount.run(
+        '88900', 'System Control Account', 'liability', 'credit', 0, 'active'
+    ).lastInsertRowid;
 
-    insertAccount.run(
-        '9100', 'Inactive Account', 'asset', 'debit', 1, 'inactive'
-    );
+    const inactiveAccountId = insertAccount.run(
+        '88910', 'Inactive Account', 'asset', 'debit', 1, 'inactive'
+    ).lastInsertRowid;
 
     const insertJournal = db.prepare(`
         INSERT INTO journal_entries (
@@ -169,7 +166,7 @@ try {
     const manualLine = insertLine.run(
         manualJournal,
         1,
-        1,
+        cashAccountId,
         'Manual debit',
         10000,
         0
@@ -179,7 +176,7 @@ try {
     const systemLine = insertLine.run(
         systemJournal,
         1,
-        1,
+        cashAccountId,
         'System debit',
         10000,
         0
@@ -187,7 +184,7 @@ try {
 
     // 1. System journal can change a draft line to a restricted account.
     test('System journal can update a line to a restricted account', () => {
-        updateLineAccount.run(3, systemLine);
+        updateLineAccount.run(restrictedAccountId, systemLine);
 
         const line = db.prepare(`
             SELECT account_id
@@ -195,7 +192,7 @@ try {
             WHERE id = ?
         `).get(systemLine);
 
-        if (line.account_id !== 3) {
+        if (line.account_id !== restrictedAccountId) {
             throw new Error('System journal line was not updated');
         }
     });
@@ -203,7 +200,7 @@ try {
     // 2. Manual journal cannot change a line to a restricted account.
     test('Manual journal cannot update a line to a restricted account', () => {
         expectFailure(
-            () => updateLineAccount.run(3, manualLine),
+            () => updateLineAccount.run(restrictedAccountId, manualLine),
             'Manual journals cannot use this account'
         );
     });
@@ -211,7 +208,7 @@ try {
     // 3. Inactive accounts cannot be used by system journals.
     test('System journal cannot update a line to an inactive account', () => {
         expectFailure(
-            () => updateLineAccount.run(4, systemLine),
+            () => updateLineAccount.run(inactiveAccountId, systemLine),
             'Journal line requires an active account'
         );
     });
@@ -222,7 +219,7 @@ try {
             () => insertLine.run(
                 manualJournal,
                 2,
-                3,
+                restrictedAccountId,
                 'Restricted manual line',
                 10000,
                 0
@@ -236,7 +233,7 @@ try {
         insertLine.run(
             systemJournal,
             2,
-            3,
+            restrictedAccountId,
             'Restricted system line',
             0,
             10000
@@ -246,11 +243,35 @@ try {
             SELECT COUNT(*) AS total
             FROM journal_entry_lines
             WHERE journal_entry_id = ?
-              AND account_id = 3
-        `).get(systemJournal).total;
+              AND account_id = ?
+        `).get(systemJournal, restrictedAccountId).total;
 
         if (count !== 2) {
             throw new Error('System account line was not inserted');
+        }
+    });
+
+    // Draft journal source references can be assigned.
+    test('Draft journal source references can be updated', () => {
+        db.prepare(`
+            UPDATE journal_entries
+            SET
+                reference_type = 'test_document',
+                reference_id = 1
+            WHERE id = ?
+        `).run(manualJournal);
+
+        const journal = db.prepare(`
+            SELECT reference_type, reference_id
+            FROM journal_entries
+            WHERE id = ?
+        `).get(manualJournal);
+
+        if (
+            journal.reference_type !== 'test_document'
+            || journal.reference_id !== 1
+        ) {
+            throw new Error('Draft journal reference was not updated');
         }
     });
 
@@ -265,7 +286,7 @@ try {
     insertLine.run(
         postedJournal,
         1,
-        1,
+        cashAccountId,
         'Cash debit',
         50000,
         0
@@ -274,7 +295,7 @@ try {
     insertLine.run(
         postedJournal,
         2,
-        2,
+        incomeAccountId,
         'Income credit',
         0,
         50000
@@ -289,13 +310,37 @@ try {
         WHERE id = ?
     `).run(postedJournal);
 
-    // 6. Posted account code cannot change.
+    // 6. Posted journal source reference type cannot change.
+    test('Posted journal reference type cannot change', () => {
+        expectFailure(
+            () => db.prepare(`
+                UPDATE journal_entries
+                SET reference_type = 'invoice'
+                WHERE id = ?
+            `).run(postedJournal),
+            'Posted journal source references cannot be changed'
+        );
+    });
+
+    // 7. Posted journal source reference ID cannot change.
+    test('Posted journal reference ID cannot change', () => {
+        expectFailure(
+            () => db.prepare(`
+                UPDATE journal_entries
+                SET reference_id = 1
+                WHERE id = ?
+            `).run(postedJournal),
+            'Posted journal source references cannot be changed'
+        );
+    });
+
+    // 8. Posted account code cannot change.
     test('Account code cannot change after posted journal usage', () => {
         expectFailure(
             () => db.prepare(`
                 UPDATE chart_of_accounts
                 SET account_code = '1001'
-                WHERE id = 1
+                WHERE account_code = '88001'
             `).run(),
             'Account identity and classification cannot change'
         );
@@ -307,7 +352,7 @@ try {
             () => db.prepare(`
                 UPDATE chart_of_accounts
                 SET account_name = 'Renamed Cash'
-                WHERE id = 1
+                WHERE account_code = '88001'
             `).run(),
             'Account identity and classification cannot change'
         );
@@ -319,7 +364,7 @@ try {
             () => db.prepare(`
                 UPDATE chart_of_accounts
                 SET account_type = 'expense'
-                WHERE id = 1
+                WHERE account_code = '88001'
             `).run(),
             'Account identity and classification cannot change'
         );
@@ -331,7 +376,7 @@ try {
             () => db.prepare(`
                 UPDATE chart_of_accounts
                 SET normal_balance = 'credit'
-                WHERE id = 1
+                WHERE account_code = '88001'
             `).run(),
             'Account identity and classification cannot change'
         );
@@ -342,13 +387,13 @@ try {
         db.prepare(`
             UPDATE chart_of_accounts
             SET description = 'Updated account description'
-            WHERE id = 1
+            WHERE account_code = '88001'
         `).run();
 
         const account = db.prepare(`
             SELECT description
             FROM chart_of_accounts
-            WHERE id = 1
+            WHERE account_code = '88001'
         `).get();
 
         if (account.description !== 'Updated account description') {
@@ -361,13 +406,13 @@ try {
         db.prepare(`
             UPDATE chart_of_accounts
             SET allow_manual_posting = 0
-            WHERE id = 1
+            WHERE account_code = '88001'
         `).run();
 
         const account = db.prepare(`
             SELECT allow_manual_posting
             FROM chart_of_accounts
-            WHERE id = 1
+            WHERE account_code = '88001'
         `).get();
 
         if (account.allow_manual_posting !== 0) {
@@ -380,13 +425,13 @@ try {
         db.prepare(`
             UPDATE chart_of_accounts
             SET status = 'inactive'
-            WHERE id = 1
+            WHERE account_code = '88001'
         `).run();
 
         const account = db.prepare(`
             SELECT status
             FROM chart_of_accounts
-            WHERE id = 1
+            WHERE account_code = '88001'
         `).get();
 
         if (account.status !== 'inactive') {
@@ -399,7 +444,7 @@ try {
         expectFailure(
             () => db.prepare(`
                 DELETE FROM chart_of_accounts
-                WHERE id = 1
+                WHERE account_code = '88001'
             `).run(),
             'Accounts with posted journal history cannot be deleted'
         );
@@ -410,13 +455,13 @@ try {
         db.prepare(`
             UPDATE chart_of_accounts
             SET account_name = 'Updated Income Account'
-            WHERE id = 3
+            WHERE account_code = '88900'
         `).run();
 
         const account = db.prepare(`
             SELECT account_name
             FROM chart_of_accounts
-            WHERE id = 3
+            WHERE account_code = '88900'
         `).get();
 
         if (account.account_name !== 'Updated Income Account') {
